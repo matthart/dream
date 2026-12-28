@@ -1,0 +1,144 @@
+name: Build macOS ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      broadcast_website_viewer:
+        description: "Include the optional Qt WebEngine broadcast website viewer"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      BWS: ${{ inputs.broadcast_website_viewer && 'ON' || 'OFF' }}
+    steps:
+      - name: Check out Dream and pinned codec submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify native Apple Silicon runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          git submodule status --recursive
+
+      - name: Install native build dependencies
+        run: |
+          set -euo pipefail
+          brew install cmake ninja pkgconf fftw portaudio hamlib soapysdr \
+            libsoxr libsndfile opus speexdsp
+          echo "BREW_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
+
+      - name: Install Qt 6.8.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: mac
+          target: desktop
+          arch: clang_64
+          aqtversion: '==3.3.0'
+          modules: ${{ inputs.broadcast_website_viewer && 'qtpositioning qtwebchannel qtwebengine' || '' }}
+
+      - name: Check Qt architecture and fetch Qwt
+        run: |
+          set -euo pipefail
+          lipo -verify_arch arm64 "$QT_ROOT_DIR/lib/QtCore.framework/Versions/A/QtCore"
+          test -x "$QT_ROOT_DIR/bin/macdeployqt"
+          cmake -P cmake/FetchQwt.cmake
+
+      - name: Configure native ARM64 build
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cmake -S . -B build/mac -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR;$BREW_PREFIX" \
+            "-DQWT_SOURCE_DIR=$PWD/libs/qwt-6.3.0" \
+            -DUSE_QT=ON \
+            -DENABLE_VENDORED_FDK=ON \
+            -DENABLE_CODEC_TESTS=ON \
+            -DENABLE_PORTAUDIO=ON \
+            -DENABLE_HAMLIB=ON \
+            -DENABLE_SOAPYSDR=ON \
+            -DENABLE_SDR_TX=ON \
+            -DENABLE_OPUS=ON \
+            -DENABLE_SNDFILE=ON \
+            -DENABLE_SPEEXDSP=ON \
+            "-DENABLE_BWS=$BWS"
+
+      - name: Compile Dream and codec tests
+        run: cmake --build build/mac --parallel 3
+
+      - name: Run DRM AAC and xHE-AAC tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build/mac --output-on-failure --no-tests=error
+
+      - name: Package Dream.app using the upstream deployment script
+        run: |
+          set -euo pipefail
+          export PATH="$QT_ROOT_DIR/bin:$PATH"
+          bash macx/package-qt6.sh build/mac "-libpath=$BREW_PREFIX/lib"
+
+      - name: Verify package and record build provenance
+        run: |
+          set -euo pipefail
+          app="$(find build/mac -type d -name Dream.app -print -quit)"
+          archive="$(find build/mac -type f -name Dream.zip -print -quit)"
+          test -n "$app"
+          test -n "$archive"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          bin="$app/Contents/MacOS/$executable"
+          test -x "$bin"
+          test "$(lipo -archs "$bin")" = arm64
+          codesign --verify --deep --strict --verbose=2 "$app"
+          unzip -tq "$archive"
+          otool -L "$bin"
+          # Reject direct dependencies on runner-specific paths.
+          if otool -L "$bin" | tail -n +2 | grep -Eq '^[[:space:]]+(/opt/homebrew/|/usr/local/|/Users/runner/)'; then
+            echo "Dream still links directly to a runner-specific library" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$archive" dist/Dream-macos-arm64.zip
+          cp COPYING dist/COPYING.txt
+          cp libs/fdk-aac/NOTICE dist/NOTICE.fdk-aac.txt
+          {
+            echo "Dream: $(git rev-parse HEAD)"
+            echo "FDK-AAC DRM: $(git -C libs/fdk-aac rev-parse HEAD)"
+            echo "Qt: 6.8.3"
+            echo "Architecture: $(lipo -archs "$bin")"
+            echo "Requested deployment target: macOS 15.0"
+            echo "Broadcast website viewer: $BWS"
+            echo
+            xcodebuild -version
+            cmake --version
+            brew list --versions fftw portaudio hamlib soapysdr libsoxr libsndfile opus speexdsp
+          } > dist/build-info.txt
+          (cd dist && shasum -a 256 Dream-macos-arm64.zip > SHA256SUMS.txt)
+
+      - name: Upload macOS ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dream-macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
