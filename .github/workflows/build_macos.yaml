@@ -58,7 +58,8 @@ jobs:
       - name: Check Qt architecture and fetch Qwt
         run: |
           set -euo pipefail
-          lipo -verify_arch arm64 "$QT_ROOT_DIR/lib/QtCore.framework/Versions/A/QtCore"
+          lipo "$QT_ROOT_DIR/lib/QtCore.framework/Versions/A/QtCore" -archs
+          lipo "$QT_ROOT_DIR/lib/QtCore.framework/Versions/A/QtCore" -verify_arch arm64
           test -x "$QT_ROOT_DIR/bin/macdeployqt"
           cmake -P cmake/FetchQwt.cmake
 
